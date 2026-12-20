@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TemirDaftar</string>
+    <string name="title_activity_main">TemirDaftar</string>
+    <string name="package_name">uz.temirdaftar.app</string>
+    <string name="custom_url_scheme">uz.temirdaftar.app</string>
+</resources>
