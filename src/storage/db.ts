@@ -4,9 +4,65 @@ const DB_NAME = 'temirdaftar-db';
 const DB_VERSION = 1;
 const ORDERS_STORE = 'orders';
 const AUDIO_STORE = 'audioBlobs';
+const FALLBACK_ORDERS_KEY = 'temirdaftar_orders_fallback_v1';
+
+interface StoredAudioRecord {
+  id: string;
+  bytes?: ArrayBuffer;
+  blob?: Blob;
+  mimeType: string;
+  durationSec: number;
+  createdAt: string;
+}
+
+function readFallbackOrders(): Order[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(FALLBACK_ORDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Order[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFallbackOrders(orders: Order[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(FALLBACK_ORDERS_KEY, JSON.stringify(orders));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+async function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer();
+  }
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (reader.result instanceof ArrayBuffer) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Failed to read audio bytes'));
+        }
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read audio bytes'));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+  return new ArrayBuffer(0);
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = () => {
@@ -33,71 +89,115 @@ function waitTx(tx: IDBTransaction): Promise<void> {
 }
 
 export async function getAllOrders(): Promise<Order[]> {
-  const db = await openDb();
   try {
-    return await new Promise<Order[]>((resolve, reject) => {
-      const tx = db.transaction(ORDERS_STORE, 'readonly');
-      const store = tx.objectStore(ORDERS_STORE);
-      const req = store.getAll();
-      req.onsuccess = () => resolve((req.result as Order[]) || []);
-      req.onerror = () => reject(req.error ?? new Error('Failed to load orders'));
-    });
-  } finally {
-    db.close();
+    const db = await openDb();
+    try {
+      const idbOrders = await new Promise<Order[]>((resolve, reject) => {
+        const tx = db.transaction(ORDERS_STORE, 'readonly');
+        const store = tx.objectStore(ORDERS_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => resolve((req.result as Order[]) || []);
+        req.onerror = () => reject(req.error ?? new Error('Failed to load orders'));
+      });
+
+      const fallback = readFallbackOrders();
+      if (fallback.length === 0) return idbOrders;
+
+      // Merge any orders saved during an IndexedDB outage without losing newer edits
+      const byId = new Map<string, Order>();
+      for (const item of fallback) byId.set(item.id, item);
+      for (const item of idbOrders) byId.set(item.id, item);
+      return Array.from(byId.values());
+    } finally {
+      db.close();
+    }
+  } catch {
+    return readFallbackOrders();
   }
 }
 
 export async function saveOrder(order: Order): Promise<Order> {
-  const db = await openDb();
   try {
-    const tx = db.transaction(ORDERS_STORE, 'readwrite');
-    tx.objectStore(ORDERS_STORE).put(order);
-    await waitTx(tx);
-    return order;
-  } finally {
-    db.close();
+    const db = await openDb();
+    try {
+      const tx = db.transaction(ORDERS_STORE, 'readwrite');
+      tx.objectStore(ORDERS_STORE).put(order);
+      await waitTx(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    const existing = readFallbackOrders();
+    const next = existing.filter((o) => o.id !== order.id);
+    next.push(order);
+    writeFallbackOrders(next);
   }
+  return order;
 }
 
 export async function deleteOrder(id: string): Promise<void> {
-  const db = await openDb();
-  try {
-    const existing = await new Promise<Order | undefined>((resolve, reject) => {
-      const tx = db.transaction(ORDERS_STORE, 'readonly');
-      const req = tx.objectStore(ORDERS_STORE).get(id);
-      req.onsuccess = () => resolve(req.result as Order | undefined);
-      req.onerror = () => reject(req.error ?? new Error('Failed to read order before delete'));
-    });
+  const fallback = readFallbackOrders();
+  if (fallback.some((o) => o.id === id)) {
+    writeFallbackOrders(fallback.filter((o) => o.id !== id));
+  }
 
-    const storeNames = existing?.audioId ? [ORDERS_STORE, AUDIO_STORE] : [ORDERS_STORE];
-    const tx = db.transaction(storeNames, 'readwrite');
-    tx.objectStore(ORDERS_STORE).delete(id);
-    if (existing?.audioId) {
-      tx.objectStore(AUDIO_STORE).delete(existing.audioId);
+  try {
+    const db = await openDb();
+    try {
+      const existing = await new Promise<Order | undefined>((resolve, reject) => {
+        const tx = db.transaction(ORDERS_STORE, 'readonly');
+        const req = tx.objectStore(ORDERS_STORE).get(id);
+        req.onsuccess = () => resolve(req.result as Order | undefined);
+        req.onerror = () => reject(req.error ?? new Error('Failed to read order before delete'));
+      });
+
+      const storeNames = existing?.audioId ? [ORDERS_STORE, AUDIO_STORE] : [ORDERS_STORE];
+      const tx = db.transaction(storeNames, 'readwrite');
+      tx.objectStore(ORDERS_STORE).delete(id);
+      if (existing?.audioId) {
+        tx.objectStore(AUDIO_STORE).delete(existing.audioId);
+      }
+      await waitTx(tx);
+    } finally {
+      db.close();
     }
-    await waitTx(tx);
-  } finally {
-    db.close();
+  } catch {
+    // Fallback copy already removed above
   }
 }
 
 export async function clearAllOrders(): Promise<void> {
-  const db = await openDb();
+  writeFallbackOrders([]);
   try {
-    const tx = db.transaction([ORDERS_STORE, AUDIO_STORE], 'readwrite');
-    tx.objectStore(ORDERS_STORE).clear();
-    tx.objectStore(AUDIO_STORE).clear();
-    await waitTx(tx);
-  } finally {
-    db.close();
+    const db = await openDb();
+    try {
+      const tx = db.transaction([ORDERS_STORE, AUDIO_STORE], 'readwrite');
+      tx.objectStore(ORDERS_STORE).clear();
+      tx.objectStore(AUDIO_STORE).clear();
+      await waitTx(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Fallback already cleared
   }
 }
 
 export async function saveAudioBlob(record: AudioClipRecord): Promise<AudioClipRecord> {
+  // Store raw ArrayBuffer instead of Blob for 100% reliability on Android System WebView
+  const bytes = await blobToArrayBuffer(record.blob);
+  const stored: StoredAudioRecord = {
+    id: record.id,
+    bytes,
+    mimeType: record.mimeType || record.blob.type || 'audio/webm',
+    durationSec: record.durationSec,
+    createdAt: record.createdAt,
+  };
+
   const db = await openDb();
   try {
     const tx = db.transaction(AUDIO_STORE, 'readwrite');
-    tx.objectStore(AUDIO_STORE).put(record);
+    tx.objectStore(AUDIO_STORE).put(stored);
     await waitTx(tx);
     return record;
   } finally {
@@ -106,27 +206,54 @@ export async function saveAudioBlob(record: AudioClipRecord): Promise<AudioClipR
 }
 
 export async function getAudioBlob(id: string): Promise<AudioClipRecord | null> {
-  const db = await openDb();
   try {
-    return await new Promise<AudioClipRecord | null>((resolve, reject) => {
-      const tx = db.transaction(AUDIO_STORE, 'readonly');
-      const req = tx.objectStore(AUDIO_STORE).get(id);
-      req.onsuccess = () => resolve((req.result as AudioClipRecord | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('Failed to load audio clip'));
-    });
-  } finally {
-    db.close();
+    const db = await openDb();
+    try {
+      const raw = await new Promise<StoredAudioRecord | undefined>((resolve, reject) => {
+        const tx = db.transaction(AUDIO_STORE, 'readonly');
+        const req = tx.objectStore(AUDIO_STORE).get(id);
+        req.onsuccess = () => resolve(req.result as StoredAudioRecord | undefined);
+        req.onerror = () => reject(req.error ?? new Error('Failed to load audio clip'));
+      });
+      if (!raw) return null;
+
+      const mimeType = raw.mimeType || 'audio/webm';
+      let blob: Blob;
+      if (raw.bytes) {
+        blob = new Blob([raw.bytes], { type: mimeType });
+      } else if (raw.blob instanceof Blob) {
+        blob = raw.blob;
+      } else {
+        return null;
+      }
+
+      return {
+        id: raw.id,
+        blob,
+        mimeType,
+        durationSec: raw.durationSec,
+        createdAt: raw.createdAt,
+      };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
   }
 }
 
 export async function deleteAudioBlob(id: string): Promise<void> {
-  const db = await openDb();
   try {
-    const tx = db.transaction(AUDIO_STORE, 'readwrite');
-    tx.objectStore(AUDIO_STORE).delete(id);
-    await waitTx(tx);
-  } finally {
-    db.close();
+    const db = await openDb();
+    try {
+      const tx = db.transaction(AUDIO_STORE, 'readwrite');
+      tx.objectStore(AUDIO_STORE).delete(id);
+      await waitTx(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -197,38 +324,49 @@ export async function importOrdersJson(jsonText: string): Promise<number> {
     throw new Error('No valid orders found in backup');
   }
 
-  const db = await openDb();
+  const normalized: Order[] = validOrders.map((order) => ({
+    ...order,
+    orderNumber: order.orderNumber || '#101',
+    category: order.category || 'boshqa',
+    description: order.description || '',
+    dimensions: order.dimensions || '',
+    quantity: Number(order.quantity) > 0 ? Number(order.quantity) : 1,
+    clientName: order.clientName || '',
+    clientPhone: order.clientPhone || '',
+    address: order.address || '',
+    totalPrice: typeof order.totalPrice === 'number' ? order.totalPrice : null,
+    prepayment: typeof order.prepayment === 'number' ? order.prepayment : 0,
+    dueDate: order.dueDate ?? null,
+    status: order.status || 'new',
+    notes: order.notes || '',
+    rawTranscript: order.rawTranscript || '',
+    audioId: order.audioId ?? null,
+    audioDurationSec: order.audioDurationSec ?? null,
+    transcriptionStatus: order.transcriptionStatus || 'none',
+    transcriptionError: order.transcriptionError ?? null,
+    createdAt: order.createdAt || new Date().toISOString(),
+    updatedAt: order.updatedAt || new Date().toISOString(),
+  }));
+
   try {
-    const tx = db.transaction(ORDERS_STORE, 'readwrite');
-    const store = tx.objectStore(ORDERS_STORE);
-    for (const order of validOrders) {
-      store.put({
-        ...order,
-        orderNumber: order.orderNumber || '#101',
-        category: order.category || 'boshqa',
-        description: order.description || '',
-        dimensions: order.dimensions || '',
-        quantity: Number(order.quantity) > 0 ? Number(order.quantity) : 1,
-        clientName: order.clientName || '',
-        clientPhone: order.clientPhone || '',
-        address: order.address || '',
-        totalPrice: typeof order.totalPrice === 'number' ? order.totalPrice : null,
-        prepayment: typeof order.prepayment === 'number' ? order.prepayment : 0,
-        dueDate: order.dueDate ?? null,
-        status: order.status || 'new',
-        notes: order.notes || '',
-        rawTranscript: order.rawTranscript || '',
-        audioId: order.audioId ?? null,
-        audioDurationSec: order.audioDurationSec ?? null,
-        transcriptionStatus: order.transcriptionStatus || 'none',
-        transcriptionError: order.transcriptionError ?? null,
-        createdAt: order.createdAt || new Date().toISOString(),
-        updatedAt: order.updatedAt || new Date().toISOString(),
-      });
+    const db = await openDb();
+    try {
+      const tx = db.transaction(ORDERS_STORE, 'readwrite');
+      const store = tx.objectStore(ORDERS_STORE);
+      for (const order of normalized) {
+        store.put(order);
+      }
+      await waitTx(tx);
+    } finally {
+      db.close();
     }
-    await waitTx(tx);
-    return validOrders.length;
-  } finally {
-    db.close();
+  } catch {
+    const existing = readFallbackOrders();
+    const byId = new Map<string, Order>();
+    for (const o of existing) byId.set(o.id, o);
+    for (const o of normalized) byId.set(o.id, o);
+    writeFallbackOrders(Array.from(byId.values()));
   }
+
+  return normalized.length;
 }

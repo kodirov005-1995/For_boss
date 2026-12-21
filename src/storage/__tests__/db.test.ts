@@ -65,6 +65,8 @@ describe('IndexedDB storage', () => {
     const audio = await getAudioBlob('aud-1');
     expect(audio).not.toBeNull();
     expect(audio?.durationSec).toBe(6);
+    expect(audio?.blob.size).toBeGreaterThan(0);
+    expect(audio?.mimeType).toBe('audio/webm');
 
     await deleteOrder('ord-a');
     expect(await getAllOrders()).toHaveLength(0);

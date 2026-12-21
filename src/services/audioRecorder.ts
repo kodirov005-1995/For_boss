@@ -22,6 +22,7 @@ interface SpeechRecognitionLike {
   interimResults: boolean;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: unknown) => void) | null;
+  onend: (() => void) | null;
   start: () => void;
   stop: () => void;
 }
@@ -44,6 +45,12 @@ export interface RecordingResult {
   liveTranscript: string;
 }
 
+export interface VoiceSessionLike {
+  start(): Promise<void>;
+  stop(): Promise<RecordingResult>;
+  cancel(): void;
+}
+
 const MIME_CANDIDATES = [
   'audio/webm;codecs=opus',
   'audio/webm',
@@ -55,8 +62,12 @@ const MIME_CANDIDATES = [
 function selectBestMimeType(): string {
   if (typeof MediaRecorder === 'undefined') return '';
   for (const mime of MIME_CANDIDATES) {
-    if (MediaRecorder.isTypeSupported(mime)) {
-      return mime;
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) {
+        return mime;
+      }
+    } catch {
+      // Ignore MIME check errors on older WebViews
     }
   }
   return '';
@@ -70,7 +81,7 @@ export function isRecordingSupported(): boolean {
   );
 }
 
-export class VoiceRecorderSession {
+export class VoiceRecorderSession implements VoiceSessionLike {
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
   private audioContext: AudioContext | null = null;
@@ -84,10 +95,13 @@ export class VoiceRecorderSession {
   private latestTranscript = '';
   private mimeType = 'audio/webm';
   private callbacks: RecorderCallbacks;
+  private speechLang: string;
   private barCount = 24;
+  private stopped = false;
 
-  constructor(callbacks: RecorderCallbacks) {
+  constructor(callbacks: RecorderCallbacks, speechLang: string = 'uz-UZ') {
     this.callbacks = callbacks;
+    this.speechLang = speechLang;
   }
 
   async start(): Promise<void> {
@@ -95,6 +109,7 @@ export class VoiceRecorderSession {
       throw new Error('UNSUPPORTED');
     }
 
+    this.stopped = false;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     this.stream = stream;
     this.chunks = [];
@@ -103,9 +118,14 @@ export class VoiceRecorderSession {
 
     const preferredMime = selectBestMimeType();
     this.mimeType = preferredMime || 'audio/webm';
-    const recorder = preferredMime
-      ? new MediaRecorder(stream, { mimeType: preferredMime })
-      : new MediaRecorder(stream);
+    let recorder: MediaRecorder;
+    try {
+      recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+    } catch {
+      recorder = new MediaRecorder(stream);
+    }
 
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) {
@@ -130,7 +150,7 @@ export class VoiceRecorderSession {
 
       const data = new Uint8Array(analyser.frequencyBinCount);
       const tick = () => {
-        if (!this.analyser) return;
+        if (!this.analyser || this.stopped) return;
         this.analyser.getByteFrequencyData(data);
         const bars: number[] = [];
         for (let i = 0; i < this.barCount; i += 1) {
@@ -151,13 +171,13 @@ export class VoiceRecorderSession {
       this.callbacks.onElapsed(elapsed);
     }, 250);
 
-    // Parallel browser SpeechRecognition (helps instant Uzbek preview / offline mode)
+    // Parallel browser SpeechRecognition (helps instant Uzbek preview on desktop/mobile Chrome)
     const win = window as WindowWithSpeech;
     const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (SpeechCtor) {
       try {
         const recognition = new SpeechCtor();
-        recognition.lang = 'uz-UZ';
+        recognition.lang = this.speechLang;
         recognition.continuous = true;
         recognition.interimResults = true;
         recognition.onresult = (event) => {
@@ -176,6 +196,15 @@ export class VoiceRecorderSession {
         recognition.onerror = () => {
           // Non-fatal; Whisper/Gemini still receives full audio blob.
         };
+        recognition.onend = () => {
+          if (!this.stopped && this.speech === recognition) {
+            try {
+              recognition.start();
+            } catch {
+              // Ignore restart failures when browser stops speech service
+            }
+          }
+        };
         recognition.start();
         this.speech = recognition;
       } catch {
@@ -185,6 +214,7 @@ export class VoiceRecorderSession {
   }
 
   async stop(): Promise<RecordingResult> {
+    this.stopped = true;
     const durationSec = Math.max(1, Math.round((Date.now() - this.startedAt) / 1000));
     const liveTranscript = this.latestTranscript;
 
@@ -193,11 +223,31 @@ export class VoiceRecorderSession {
 
     if (recorder && recorder.state !== 'inactive') {
       blob = await new Promise<Blob>((resolve) => {
-        recorder.onstop = () => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(safetyTimer);
           const finalType = recorder.mimeType || this.mimeType || 'audio/webm';
           resolve(new Blob(this.chunks, { type: finalType }));
         };
-        recorder.stop();
+
+        const safetyTimer = window.setTimeout(finish, 1500);
+        recorder.onstop = finish;
+        recorder.onerror = finish;
+
+        try {
+          if (recorder.state === 'recording') {
+            try {
+              recorder.requestData();
+            } catch {
+              // Ignore if WebView does not support requestData right before stop
+            }
+          }
+          recorder.stop();
+        } catch {
+          finish();
+        }
       });
     } else {
       blob = new Blob(this.chunks, { type: this.mimeType });
@@ -213,6 +263,7 @@ export class VoiceRecorderSession {
   }
 
   cancel(): void {
+    this.stopped = true;
     if (this.recorder && this.recorder.state !== 'inactive') {
       try {
         this.recorder.stop();
@@ -234,6 +285,7 @@ export class VoiceRecorderSession {
     }
     if (this.speech) {
       try {
+        this.speech.onend = null;
         this.speech.stop();
       } catch {
         // Ignore speech stop errors.

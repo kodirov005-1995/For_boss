@@ -23,7 +23,15 @@ import { TRANSLATIONS } from '../i18n/translations';
 import { formatDuration } from '../utils/format';
 import { ALL_CATEGORIES, CategoryIcon } from './CategoryIcon';
 import { AudioPlayerPill } from './AudioPlayerPill';
-import { isRecordingSupported, VoiceRecorderSession } from '../services/audioRecorder';
+import {
+  isRecordingSupported,
+  VoiceRecorderSession,
+  type VoiceSessionLike,
+} from '../services/audioRecorder';
+import {
+  isNativeAndroidSpeechAvailable,
+  NativeAndroidSpeechSession,
+} from '../services/nativeSpeech';
 import { parseTextSmart, transcribeAndParseAudio } from '../services/voicePipeline';
 import { parseUzbekOrderText } from '../services/uzbekParser';
 import { hasCyrillic, latinToUzbekCyrillic } from '../services/uzbekTranslit';
@@ -215,30 +223,70 @@ export function VoiceOrderSheet({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [parsingText, setParsingText] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
   const [showMoreFields, setShowMoreFields] = useState(() =>
     Boolean(initialOrder?.totalPrice || initialOrder?.dueDate || initialOrder?.address)
   );
-  const sessionRef = useRef<VoiceRecorderSession | null>(null);
+  const sessionRef = useRef<VoiceSessionLike | null>(null);
+  const usedNativeSpeechRef = useRef(false);
+  const nativeSpeechErrorRef = useRef<string | null>(null);
 
   const quickSides = [t.sideRight, t.sideLeft, t.sideTop, t.sideBack];
 
   const startRecording = async () => {
     setMicError(null);
+    setSaveError(null);
     setElapsedSec(0);
     setLiveTranscript('');
+    setLevels(Array(24).fill(0.16));
+    nativeSpeechErrorRef.current = null;
+
+    const speechLang = lang === 'ru' ? 'ru-RU' : 'uz-UZ';
+    const callbacks = {
+      onLevels: (bars: number[]) => setLevels(bars),
+      onElapsed: (secs: number) => setElapsedSec(secs),
+      onLiveTranscript: (text: string) => setLiveTranscript(text),
+    };
+
+    // On Android APK without cloud API key, use native Android SpeechRecognizer
+    // because Android System WebView does not expose webkitSpeechRecognition.
+    const shouldTryNativeSpeech =
+      settings.provider === 'offline' && (await isNativeAndroidSpeechAvailable());
+
+    if (shouldTryNativeSpeech) {
+      const nativeSession = new NativeAndroidSpeechSession(callbacks, {
+        language: speechLang,
+        onError: (msg) => {
+          nativeSpeechErrorRef.current = msg;
+        },
+      });
+      sessionRef.current = nativeSession;
+      usedNativeSpeechRef.current = true;
+      try {
+        await nativeSession.start();
+        return;
+      } catch (err) {
+        sessionRef.current = null;
+        usedNativeSpeechRef.current = false;
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('PERMISSION_DENIED')) {
+          setMicError(t.micPermissionError);
+          return;
+        }
+        // Fall through to standard MediaRecorder if native speech could not start
+      }
+    }
+
     if (!isRecordingSupported()) {
       setMicError(t.micUnsupported);
       return;
     }
 
-    const session = new VoiceRecorderSession({
-      onLevels: (bars) => setLevels(bars),
-      onElapsed: (secs) => setElapsedSec(secs),
-      onLiveTranscript: (text) => setLiveTranscript(text),
-    });
+    const session = new VoiceRecorderSession(callbacks, speechLang);
     sessionRef.current = session;
+    usedNativeSpeechRef.current = false;
 
     try {
       await session.start();
@@ -270,48 +318,79 @@ export function VoiceOrderSheet({
     const session = sessionRef.current;
     if (!session) return;
     sessionRef.current = null;
+    const wasNativeSpeech = usedNativeSpeechRef.current;
 
     setPhase('analyzing');
-    const result = await session.stop();
-
-    const nextAudioId = `aud-${createOrderId()}`;
     try {
-      await saveAudioBlob({
-        id: nextAudioId,
-        blob: result.blob,
-        mimeType: result.mimeType,
-        durationSec: result.durationSec,
-        createdAt: new Date().toISOString(),
-      });
-      setAudioId(nextAudioId);
-      setAudioDurationSec(result.durationSec);
-    } catch {
-      // Non-fatal if IndexedDB quota is full
+      const result = await session.stop();
+      const outputScript = settings.language === 'uz_latn' ? 'latin' : 'cyrillic';
+
+      if (wasNativeSpeech) {
+        const transcript = (result.liveTranscript || liveTranscript).trim();
+        const draft = parseUzbekOrderText(transcript, new Date(), outputScript);
+        if (transcript) {
+          setBannerText(null);
+          setTranscriptionStatus('done');
+          setTranscriptionError(null);
+          onToast(t.toastParsed);
+        } else {
+          setBannerText(nativeSpeechErrorRef.current || t.offlineAudioBanner);
+          setTranscriptionStatus('none');
+          setTranscriptionError(nativeSpeechErrorRef.current);
+        }
+        setForm((prev) => applyDraftToForm(prev, draft, lang));
+        setPhase('form');
+        return;
+      }
+
+      if (result.blob && result.blob.size > 0) {
+        const nextAudioId = `aud-${createOrderId()}`;
+        try {
+          await saveAudioBlob({
+            id: nextAudioId,
+            blob: result.blob,
+            mimeType: result.mimeType,
+            durationSec: result.durationSec,
+            createdAt: new Date().toISOString(),
+          });
+          setAudioId(nextAudioId);
+          setAudioDurationSec(result.durationSec);
+        } catch {
+          // Non-fatal if IndexedDB quota is full
+        }
+      }
+
+      const pipeline = await transcribeAndParseAudio(
+        result.blob,
+        settings,
+        result.liveTranscript || liveTranscript,
+        new Date()
+      );
+
+      if (pipeline.warning) {
+        setBannerText(t.failedAudioBanner);
+        setTranscriptionStatus('failed');
+        setTranscriptionError(pipeline.warning);
+      } else if (pipeline.usedEngine === 'offline') {
+        setBannerText(pipeline.draft.rawTranscript ? null : t.offlineAudioBanner);
+        setTranscriptionStatus(pipeline.draft.rawTranscript ? 'done' : 'pending');
+        setTranscriptionError(null);
+      } else {
+        setBannerText(null);
+        setTranscriptionStatus(pipeline.draft.rawTranscript ? 'done' : 'pending');
+        setTranscriptionError(null);
+      }
+
+      setForm((prev) => applyDraftToForm(prev, pipeline.draft, lang));
+      setPhase('form');
+    } catch (err) {
+      const fallbackText = liveTranscript.trim();
+      const outputScript = settings.language === 'uz_latn' ? 'latin' : 'cyrillic';
+      const draft = parseUzbekOrderText(fallbackText, new Date(), outputScript);
+      setForm((prev) => applyDraftToForm(prev, draft, lang));
+      setBannerText(err instanceof Error ? err.message : t.failedAudioBanner);
+      setPhase('form');
     }
-
-    const pipeline = await transcribeAndParseAudio(
-      result.blob,
-      settings,
-      result.liveTranscript,
-      new Date()
-    );
-
-    if (pipeline.warning) {
-      setBannerText(t.failedAudioBanner);
-      setTranscriptionStatus('failed');
-      setTranscriptionError(pipeline.warning);
-    } else if (pipeline.usedEngine === 'offline') {
-      setBannerText(t.offlineAudioBanner);
-      setTranscriptionStatus(pipeline.draft.rawTranscript ? 'done' : 'pending');
-      setTranscriptionError(null);
-    } else {
-      setBannerText(null);
-      setTranscriptionStatus(pipeline.draft.rawTranscript ? 'done' : 'pending');
-      setTranscriptionError(null);
-    }
-
-    setForm((prev) => applyDraftToForm(prev, pipeline.draft, lang));
-    setPhase('form');
   };
 
   const handleUseDemoSample = (sampleText: string) => {
@@ -348,12 +427,14 @@ export function VoiceOrderSheet({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedTitle = form.title.trim() || (audioId ? t.categories[form.category] : '');
+    const resolvedTitle = form.title.trim() || t.categories[form.category];
     if (!resolvedTitle) {
       setTitleError(t.validationTitleRequired);
+      onToast(t.validationTitleRequired);
       return;
     }
     setTitleError(null);
+    setSaveError(null);
     setSaving(true);
     try {
       const totalPrice = parseDigits(form.totalPriceInput);
@@ -384,6 +465,10 @@ export function VoiceOrderSheet({
         transcriptionError,
       });
       onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Save failed';
+      setSaveError(msg);
+      onToast(msg);
     } finally {
       setSaving(false);
     }
@@ -402,7 +487,11 @@ export function VoiceOrderSheet({
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-[2px] animate-fade-in"
-      onClick={onClose}
+      onClick={() => {
+        if (phase === 'form' && !saving) {
+          onClose();
+        }
+      }}
     >
       <div
         className="flex max-h-[92dvh] w-full max-w-[480px] flex-col overflow-hidden rounded-t-[24px] bg-[#F5F3EE] shadow-2xl animate-sheet-up"
@@ -557,7 +646,7 @@ export function VoiceOrderSheet({
 
         {/* Phase 3: Focused Capture Form */}
         {phase === 'form' && (
-          <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
+          <form noValidate onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 pb-8">
               {audioId && (
                 <AudioPlayerPill
@@ -580,15 +669,29 @@ export function VoiceOrderSheet({
                   <label className="text-[12px] font-bold uppercase tracking-wider text-[#5C5A55]">
                     {t.transcriptLabel}
                   </label>
-                  <button
-                    type="button"
-                    disabled={parsingText || !form.rawTranscript.trim()}
-                    onClick={() => void handleParseManualText()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#D9531E]/40 bg-[#D9531E]/10 px-2.5 py-1 text-[11px] font-bold text-[#BF4415] disabled:opacity-40 active:scale-95"
-                  >
-                    <Sparkle size={12} weight="fill" />
-                    <span>{parsingText ? '...' : t.parseFromText}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPhase('recording');
+                        void startRecording();
+                      }}
+                      aria-label={t.dockVoice}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E2DDD4] bg-white px-2 py-1 text-[11px] font-bold text-[#141413] active:scale-95"
+                    >
+                      <Microphone size={12} weight="fill" className="text-[#D9531E]" />
+                      <span>{t.dockVoice}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={parsingText || !form.rawTranscript.trim()}
+                      onClick={() => void handleParseManualText()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#D9531E]/40 bg-[#D9531E]/10 px-2.5 py-1 text-[11px] font-bold text-[#BF4415] disabled:opacity-40 active:scale-95"
+                    >
+                      <Sparkle size={12} weight="fill" />
+                      <span>{parsingText ? '...' : t.parseFromText}</span>
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   rows={2}
@@ -826,13 +929,19 @@ export function VoiceOrderSheet({
 
             {/* Sticky Save Bar */}
             <div className="border-t border-[#E2DDD4] bg-white px-5 py-3 pb-[calc(0.75rem+var(--safe-bottom))]">
+              {saveError && (
+                <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[12px] font-medium text-[#991B1B]">
+                  <WarningCircle size={15} weight="bold" className="shrink-0" />
+                  <span>{saveError}</span>
+                </div>
+              )}
               <button
                 type="submit"
                 disabled={saving}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#D9531E] py-3.5 text-[15px] font-bold text-white shadow-sm transition-colors hover:bg-[#BF4415] disabled:opacity-60 active:scale-[0.98]"
               >
                 <Check size={18} weight="bold" />
-                <span>{mode === 'edit' ? t.updateOrder : t.saveOrder}</span>
+                <span>{saving ? '...' : mode === 'edit' ? t.updateOrder : t.saveOrder}</span>
               </button>
             </div>
           </form>
